@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:flutter_file_dialog/flutter_file_dialog.dart';
 import 'app_properties.dart';
 import 'push.dart';
+import 'webview_recovery.dart';
 
 class MyWebView extends StatefulWidget {
   final String url;
@@ -17,19 +18,80 @@ class MyWebView extends StatefulWidget {
   State<MyWebView> createState() => _MyWebViewState();
 }
 
-class _MyWebViewState extends State<MyWebView> {
+class _MyWebViewState extends State<MyWebView> with WidgetsBindingObserver {
   InAppWebViewController? _controller;
   final _dio = Dio();
   double? _progress; // 0..1 or null (hidden)
   String? _ua;
 
+  // Recovery when the system ends the WebView's content process in the background
+  // (blank white screen on resume, LZT-3007). See webview_recovery.dart.
+  Key _webViewKey = UniqueKey();
+  late String _openUrl = widget.url; // page the (re)built WebView opens
+  String? _lastUrl; // last http(s) page shown
+  bool _wasInBackground = false;
+  bool _rebuilding = false;
+  final _recoveryBudget = RecoveryBudget();
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     InAppWebViewController.getDefaultUserAgent().then(
       (def) => setState(() => _ua = '$def ${AppProperties.appUserAgentTag}'),
     );
     Push.onOpen(_openFromNotification);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _wasInBackground = true;
+    } else if (state == AppLifecycleState.resumed && _wasInBackground) {
+      _wasInBackground = false;
+      _checkPageAfterResume();
+    }
+  }
+
+  /// Back from the background: if the page no longer answers (its content process was
+  /// ended while the app was away), rebuild the WebView on the same page.
+  Future<void> _checkPageAfterResume() async {
+    await Future.delayed(WebViewRecovery.resumeSettle);
+    final c = _controller;
+    if (!mounted || _rebuilding || c == null) return;
+    try {
+      if (await c.isLoading().timeout(WebViewRecovery.probeTimeout)) return;
+    } catch (_) {
+      // No answer about loading either: let the probe decide.
+    }
+    final alive = await WebViewRecovery.isAlive(
+      () => c.evaluateJavascript(source: WebViewRecovery.probeScript),
+    );
+    if (!alive && identical(c, _controller)) _rebuildWebView();
+  }
+
+  /// Replaces the WebView with a new one on the last page shown. A WebView whose renderer
+  /// is gone cannot be reused on Android, so this builds a new one instead of reloading.
+  /// Cookies and local storage are kept, so the user stays signed in.
+  void _rebuildWebView() {
+    if (!mounted || _rebuilding || !_recoveryBudget.take()) return;
+    setState(() {
+      _rebuilding = true;
+      _openUrl = WebViewRecovery.restoreUrl(_lastUrl, widget.url);
+      _controller = null;
+      _webViewKey = UniqueKey();
+    });
+  }
+
+  void _rememberUrl(WebUri? url) {
+    final s = url?.toString();
+    if (s != null && WebViewRecovery.restoreUrl(s, '') == s) _lastUrl = s;
   }
 
   /// Opens a tapped notification's page in the WebView (only pages of this app).
@@ -237,7 +299,8 @@ class _MyWebViewState extends State<MyWebView> {
         child: Stack(
           children: [
             InAppWebView(
-              initialUrlRequest: URLRequest(url: WebUri(widget.url)),
+              key: _webViewKey,
+              initialUrlRequest: URLRequest(url: WebUri(_openUrl)),
               initialSettings: InAppWebViewSettings(
                 userAgent: _ua,
                 applicationNameForUserAgent: AppProperties.appUserAgentTag,
@@ -253,9 +316,19 @@ class _MyWebViewState extends State<MyWebView> {
                 // Prevent viewport from resizing when keyboard appears on iOS
                 disableVerticalScroll: false,
                 disableHorizontalScroll: false,
+                // Android: hand a dead renderer to onRenderProcessGone instead of the
+                // system killing the whole app.
+                useOnRenderProcessGone: true,
               ),
+              // iOS: the system ended the page's web content process (often while the app
+              // was in the background); WKWebView would stay blank white.
+              onWebContentProcessDidTerminate: (c) => _rebuildWebView(),
+              // Android: the page's renderer crashed or was killed to free memory.
+              onRenderProcessGone: (c, detail) => _rebuildWebView(),
+              onUpdateVisitedHistory: (c, url, isReload) => _rememberUrl(url),
               onWebViewCreated: (c) async {
                 _controller = c;
+                _rebuilding = false;
 
                 // Push: the web app asks for the device and registers it itself.
                 c.addJavaScriptHandler(
@@ -285,6 +358,7 @@ class _MyWebViewState extends State<MyWebView> {
                 );
               },
               onLoadStop: (c, url) async {
+                _rememberUrl(url);
                 // Inject viewport meta tag to prevent zoom and keyboard shifting on iOS
                 if (Platform.isIOS) {
                   await c.evaluateJavascript(
