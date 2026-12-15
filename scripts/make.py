@@ -21,6 +21,33 @@ logging.basicConfig(
 
 logger = logging.getLogger('nocode-mobile')
 
+
+# xcodebuild prints its reason for failing in the middle of a long stream. Its output still
+# goes to the console as it comes (the builder log), and the lines that say why it failed are
+# kept for the status message, so the page names the cause instead of "archive failed"
+# (LZT-3032).
+_XCODE_ERROR = re.compile(r"(error:|\*\* (ARCHIVE|EXPORT|BUILD) FAILED \*\*|The following build commands failed|No profiles for|requires a provisioning profile|Provisioning profile .* doesn't|No signing certificate|Code Signing Error|errSec)", re.I)
+
+
+def run_xcodebuild(cmd, cwd=None, env=None):
+    """Run xcodebuild, streaming its output; answers (returncode, reason) where reason is the
+    failing lines (at most 6, each cut to 300 characters) or the last line when none matched."""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    errors, last = [], ""
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        text = line.strip()
+        if text:
+            last = text
+        if text and _XCODE_ERROR.search(text) and text not in errors:
+            errors.append(text[:300])
+    proc.wait()
+    if proc.returncode == 0:
+        return 0, ""
+    picked = [e for e in errors if "FAILED **" not in e][:6] or errors[:6] or ([last[:300]] if last else [])
+    return proc.returncode, "; ".join(picked)
+
+
 def read_cli_arguments():
     """
     Reads command line arguments for the nocode-mobile app builder.
@@ -1890,13 +1917,8 @@ exec xcodebuild "$@"
                 ]
                 
                 logger.info("Running xcodebuild with keychain unlock wrapper...")
-                archive_result = subprocess.run(
-                    archive_cmd_wrapped,
-                    cwd=f"{uuid}/ios",
-                    env=env,
-                    capture_output=False,  # Let output go to stdout/stderr for real-time viewing
-                    text=True
-                )
+                # Output still streams to the console; the failing lines are kept for the status.
+                archive_code, archive_reason = run_xcodebuild(archive_cmd_wrapped, cwd=f"{uuid}/ios", env=env)
                 
                 # Clean up wrapper script
                 try:
@@ -1905,8 +1927,8 @@ exec xcodebuild "$@"
                 except Exception as e:
                     logger.warning(f"Could not remove wrapper script: {e}")
                 
-                if archive_result.returncode != 0:
-                    raise Exception("xcodebuild archive failed")
+                if archive_code != 0:
+                    raise Exception("xcodebuild archive failed" + (f" ({archive_reason})" if archive_reason else ""))
             finally:
                 # Do not restore keychain here - export needs the same keychain as archive.
                 # Restoration happens after export (see below).
@@ -1954,11 +1976,10 @@ exec xcodebuild "$@"
                     '-exportOptionsPlist', os.path.abspath(export_options_path)
                 ]
                 logger.info(f"Export command: {' '.join(export_cmd)}")
-                export_result = subprocess.run(export_cmd, capture_output=False, text=True)
-                build_result = export_result.returncode
+                build_result, export_reason = run_xcodebuild(export_cmd)
                 
                 if build_result != 0:
-                    raise Exception("iOS build failed")
+                    raise Exception("iOS export failed" + (f" ({export_reason})" if export_reason else ""))
             finally:
                 # Restore keychain only after export so both archive and export use the build keychain
                 if original_default_keychain:
