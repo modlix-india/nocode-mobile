@@ -48,6 +48,31 @@ def run_xcodebuild(cmd, cwd=None, env=None):
     return proc.returncode, "; ".join(picked)
 
 
+def build_status_payload(build_android, android_url, android_error, build_ios, ios_url, ios_error):
+    """The status report (LZT-3038): each platform of this build with its own status, link or error,
+    and the whole build FAILED when any of them failed. The message keeps the older shape
+    ("iOS build failed: <reason>. The Android app was built.") for pages that read only it."""
+    payload = {"status": "SUCCESS"}
+    failures, built = [], []
+    for name, key, wanted, url, error in (("Android", "android", build_android, android_url, android_error),
+                                          ("iOS", "ios", build_ios, ios_url, ios_error)):
+        if not wanted:
+            continue
+        if url and not error:
+            payload[f"{key}Status"] = "SUCCESS"
+            payload[f"{key}AppURL"] = url
+            built.append(name)
+        else:
+            reason = error or "no app file was produced"
+            payload[f"{key}Status"] = "FAILED"
+            payload[f"{key}Error"] = reason
+            failures.append(f"{name} build failed: {reason}")
+    if failures:
+        payload["status"] = "FAILED"
+        payload["errorMessage"] = ". ".join(failures) + (f". The {' and '.join(built)} app was built." if built else "")
+    return payload
+
+
 def read_cli_arguments():
     """
     Reads command line arguments for the nocode-mobile app builder.
@@ -1219,11 +1244,17 @@ try :
 
     android_app_url = None
     ios_app_url = None
+    android_error_message = None
     ios_error_message = None
+    # LZT-3038: a regenerate can ask for one platform (buildAndroid / buildIos on the record);
+    # a server that does not send them means every platform the app has.
+    build_android = bool(details.get('android')) and mobileApp.get('buildAndroid') is not False
+    build_ios = bool(details.get('ios')) and mobileApp.get('buildIos') is not False
+    logger.info(f"Platforms in this build: android={build_android} ios={build_ios}")
     build_timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S')
     
     # ===================== Android Build =====================
-    if 'android' in details and details['android']:
+    if build_android:
         logger.info("Starting Android build...")
         os.system(f"cd {uuid} && flutter build appbundle --release")
 
@@ -1231,9 +1262,11 @@ try :
         filePath = f"./{uuid}/build/app/outputs/bundle/release/app-release.aab"
 
         if not os.path.exists(filePath):
-            requests.post(f"{url_prefix}/api/ui/applications/mobileApps/status/{mobileApp['id']}", headers=headers, json={"status": "FAILED", "errorMessage": "Android build failed. Please, check with Engineering team."})
-            exit(1)
+            # Reported with the iOS result below: an Android failure no longer stops the iOS build (LZT-3038)
+            android_error_message = "the app bundle was not produced. Please, check with Engineering team"
+            logger.error(f"Android build failed: {android_error_message}")
 
+    if build_android and not android_error_message:
         # Rename the file to <appCode>_<clientCode>_<timestamp>_<version>.aab
         newFileName = f"{mobileApp['appCode']}_{client_code_lowercase}_{build_timestamp}_{details['version']}.aab"
         newFilePath = f"./{uuid}/build/app/outputs/bundle/release/{newFileName}"
@@ -1252,7 +1285,7 @@ try :
         android_app_url = f"api/files/secured/file/{mobileApp['clientCode']}/_withInClient/{mobileApp['appCode']}_{client_code_lowercase}_{build_timestamp}_{details['version']}.aab"
 
     # ===================== iOS Build =====================
-    if 'ios' in details and details['ios']:
+    if build_ios:
         logger.info("Starting iOS build...")
         keychain_path = None
         keychain_name = f"build_{uuid}.keychain-db"
@@ -2031,12 +2064,8 @@ exec xcodebuild "$@"
             
         except Exception as ios_error:
             logger.error(f"iOS build error: {ios_error}")
-            # If Android was successful, keep its file but still report the iOS failure (see Update Status)
-            if android_app_url:
-                logger.warning("iOS build failed but Android build succeeded. Reporting FAILED with the Android file attached.")
-                ios_error_message = str(ios_error)
-            else:
-                raise ios_error
+            # Reported per platform below, with any Android file kept (LZT-3038)
+            ios_error_message = str(ios_error)
         finally:
             # Cleanup: Remove certificate from login keychain if we imported it there
             if 'certificate_in_login_keychain' in locals() and certificate_in_login_keychain:
@@ -2077,21 +2106,12 @@ exec xcodebuild "$@"
                 cleanup_keychain(keychain_path)
 
     # ===================== Update Status =====================
-    if android_app_url or ios_app_url:
-        status_payload = {"status": "SUCCESS"}
-        if android_app_url:
-            status_payload["androidAppURL"] = android_app_url
-        if ios_app_url:
-            status_payload["iosAppURL"] = ios_app_url
-        # A requested iOS build that failed must not pass as SUCCESS; the server keeps androidAppURL on FAILED
-        if ios_error_message:
-            status_payload["status"] = "FAILED"
-            status_payload["errorMessage"] = f"iOS build failed: {ios_error_message}. The Android app was built."
-
-        requests.post(f"{url_prefix}/api/ui/applications/mobileApps/status/{mobileApp['id']}", headers=headers, json=status_payload)
-        logger.info(f"Updated the status to {status_payload['status']}")
-    else:
-        raise Exception("No builds were successful")
+    if not build_android and not build_ios:
+        raise Exception("No platform was asked for in this build")
+    status_payload = build_status_payload(build_android, android_app_url, android_error_message,
+                                          build_ios, ios_app_url, ios_error_message)
+    requests.post(f"{url_prefix}/api/ui/applications/mobileApps/status/{mobileApp['id']}", headers=headers, json=status_payload)
+    logger.info(f"Updated the status to {status_payload['status']}")
 
     # Delete the folder (unless --keep-build is specified)
     if args.keep_build:
