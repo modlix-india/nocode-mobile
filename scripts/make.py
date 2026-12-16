@@ -11,6 +11,10 @@ import traceback
 import subprocess
 import re
 import plistlib
+import signal
+import sys
+import threading
+import time
 
 # Configure logging
 logging.basicConfig(
@@ -29,23 +33,335 @@ logger = logging.getLogger('nocode-mobile')
 _XCODE_ERROR = re.compile(r"(error:|\*\* (ARCHIVE|EXPORT|BUILD) FAILED \*\*|The following build commands failed|No profiles for|requires a provisioning profile|Provisioning profile .* doesn't|No signing certificate|Code Signing Error|errSec)", re.I)
 
 
-def run_xcodebuild(cmd, cwd=None, env=None):
+def run_xcodebuild(cmd, cwd=None, env=None, reporter=None, label="xcodebuild"):
     """Run xcodebuild, streaming its output; answers (returncode, reason) where reason is the
-    failing lines (at most 6, each cut to 300 characters) or the last line when none matched."""
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    errors, last = [], ""
-    for line in proc.stdout:
+    failing lines (at most 6, each cut to 300 characters) or the last line when none matched.
+    It runs through run_command, so it has the same timeout, heartbeats and stop (LZT-3043)."""
+    errors, last = [], [""]
+
+    def keep(line):
         print(line, end="", flush=True)
         text = line.strip()
         if text:
-            last = text
+            last[0] = text
         if text and _XCODE_ERROR.search(text) and text not in errors:
             errors.append(text[:300])
-    proc.wait()
-    if proc.returncode == 0:
+
+    returncode = run_command(reporter, cmd, label, cwd=cwd, env=env, on_line=keep)
+    if returncode == 0:
         return 0, ""
-    picked = [e for e in errors if "FAILED **" not in e][:6] or errors[:6] or ([last[:300]] if last else [])
-    return proc.returncode, "; ".join(picked)
+    picked = [e for e in errors if "FAILED **" not in e][:6] or errors[:6] or ([last[0][:300]] if last[0] else [])
+    return returncode, "; ".join(picked)
+
+
+# ===================== Build status, heartbeats and commands (LZT-3043) =====================
+# A build used to run flutter and xcodebuild with no time limit and to post its status without
+# reading the reply, so a build that hung or died left the record IN_PROGRESS for ever. Now:
+# every report carries the record's buildId, a heartbeat goes between steps and every minute
+# while a long command runs, a reply that says "cancelled" or "stale" stops the build at once
+# (the running command is killed and nothing more is reported), every long command has a time
+# limit, and any way out of a build reports FAILED exactly once.
+
+def _env_seconds(name, default):
+    try:
+        value = float(os.environ.get(name, default))
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+# Time limit for one flutter / pod / xcodebuild command; MOBILE_BUILD_COMMAND_TIMEOUT_SECONDS overrides it.
+COMMAND_TIMEOUT_SECONDS = _env_seconds('MOBILE_BUILD_COMMAND_TIMEOUT_SECONDS', 45 * 60)
+# Heartbeat period while a long command runs; the server fails a record after 20 minutes of silence.
+HEARTBEAT_SECONDS = _env_seconds('MOBILE_BUILD_HEARTBEAT_SECONDS', 60)
+STATUS_TRIES = 4                 # tries for a status report (heartbeats are tried once, the next one follows)
+STATUS_BACKOFF_SECONDS = 2       # 2, 4, 8 seconds between tries
+STATUS_TIMEOUT_SECONDS = 30      # one status POST
+KILL_GRACE_SECONDS = 10          # SIGTERM to the process group, then SIGKILL after this
+FAILED_REASON_MAX = 1000         # the FAILED reason is cut to this many characters
+
+
+class BuildStopped(BaseException):
+    """The server answered "cancelled" or "stale": this build stops at once and reports nothing more.
+    A BaseException so the build's own "except Exception" blocks do not swallow it."""
+
+
+class CommandTimeout(Exception):
+    """A command ran past its time limit and was killed; the build fails with this message."""
+
+
+def kill_process_group(proc, grace=None):
+    """Stops a command started by run_command and every process it started (its own process group):
+    SIGTERM first, SIGKILL when it is still running after the grace period."""
+    grace = KILL_GRACE_SECONDS if grace is None else grace
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _read_reply(response):
+    """Answers (reply, problem): the reply's JSON (None for an empty body) and what is wrong with it,
+    or None when the report was taken."""
+    code = response.status_code
+    text = response.text or ""
+    reply, problem = None, None
+    if text.strip():
+        try:
+            reply = response.json()
+        except ValueError:
+            problem = f"the reply is not JSON (HTTP {code}): {text[:200]}"
+    if not 200 <= code < 300:
+        problem = f"HTTP {code}: {text[:200]}"
+    return reply, problem
+
+
+def _stop_word(reply):
+    """'cancelled' or 'stale' when the server's reply says this build must stop, else None."""
+    if isinstance(reply, dict):
+        if reply.get("cancelled") is True:
+            return "cancelled"
+        if reply.get("stale") is True:
+            return "stale"
+    return None
+
+
+class BuildReporter:
+    """Sends this build's status reports and heartbeats to the server, checks every reply and
+    remembers when the server stopped the build. Heartbeats may come from the watcher thread of
+    run_command, so the stop and the running command are kept under a lock."""
+
+    def __init__(self, url_prefix, headers, app_id, build_id):
+        self.url = f"{url_prefix}/api/ui/applications/mobileApps/status/{app_id}"
+        self.headers = headers
+        self.build_id = build_id
+        self.stopped = None          # 'cancelled' or 'stale' once the server says so
+        self.final_sent = False      # the SUCCESS / FAILED report went (or was tried)
+        self._lock = threading.Lock()
+        self._proc = None
+        if build_id:
+            logger.info(f"Build id: {build_id}")
+        else:
+            logger.warning("The server sent no buildId: reports go without it and no heartbeats are sent")
+
+    def _body(self, payload):
+        body = dict(payload)
+        if self.build_id:
+            body["buildId"] = self.build_id
+        return body
+
+    def _send(self, body, what, tries):
+        """Posts one report, trying again with backoff when it fails. Answers (sent, stop) where stop
+        is 'cancelled' or 'stale' when the reply says the build must stop."""
+        problem = None
+        for attempt in range(1, tries + 1):
+            retry = True
+            try:
+                response = requests.post(self.url, headers=self.headers, json=body, timeout=STATUS_TIMEOUT_SECONDS)
+            except requests.RequestException as e:
+                problem = f"the request failed: {type(e).__name__}: {str(e)[:200]}"
+            else:
+                reply, problem = _read_reply(response)
+                stop = _stop_word(reply)
+                if stop:
+                    return True, stop
+                if problem is None:
+                    if attempt > 1:
+                        logger.info(f"{what} report went on try {attempt}")
+                    return True, None
+                code = response.status_code
+                retry = code >= 500 or code in (408, 429) or 200 <= code < 300
+            logger.warning(f"{what} report failed (try {attempt} of {tries}): {problem}")
+            if not retry:
+                break
+            if attempt < tries:
+                time.sleep(STATUS_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+        logger.error(f"{what} report could not be sent: {problem}")
+        return False, None
+
+    def report(self, payload, final=False):
+        """Sends a status report with the buildId. A final report (SUCCESS or FAILED) goes once."""
+        if self.stopped:
+            raise BuildStopped(self.stopped)
+        status = payload.get("status", "status")
+        if final:
+            self.final_sent = True
+        sent, stop = self._send(self._body(payload), status, STATUS_TRIES)
+        if stop:
+            self.stop(stop)
+            if not final:
+                raise BuildStopped(stop)
+        elif sent:
+            logger.info(f"Updated the status to {status}")
+
+    def _beat(self):
+        """One heartbeat; answers True when the reply stopped the build."""
+        if not self.build_id or self.stopped:
+            return bool(self.stopped)
+        _, stop = self._send({"buildId": self.build_id, "heartbeat": True}, "Heartbeat", 1)
+        if stop:
+            self.stop(stop)
+            return True
+        return False
+
+    def heartbeat(self):
+        """A heartbeat between build steps; raises BuildStopped when the server stopped the build."""
+        if self.stopped or self._beat():
+            raise BuildStopped(self.stopped)
+
+    def heartbeat_in_background(self):
+        """A heartbeat from the watcher thread; answers True when the build is stopped (the running
+        command is then already killed)."""
+        try:
+            return self._beat()
+        except Exception as e:
+            logger.warning(f"Heartbeat failed: {e}")
+            return False
+
+    def stop(self, reason):
+        """The server said "cancelled" or "stale": kill the running command, report nothing more."""
+        with self._lock:
+            if self.stopped:
+                return
+            self.stopped = reason
+            proc = self._proc
+        logger.warning(f"The server answered that this build is {reason}: stopping it now, with no further reports")
+        if proc is not None and proc.poll() is None:
+            logger.warning(f"Killing the running command (process group {proc.pid})")
+            kill_process_group(proc)
+
+    def attach(self, proc):
+        with self._lock:
+            self._proc = proc
+            stopped = self.stopped
+        if stopped and proc.poll() is None:
+            kill_process_group(proc)
+
+    def detach(self, proc):
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+
+    def fail_once(self, reason):
+        """Reports FAILED with a short reason, unless a final report went already or the server
+        stopped this build. Safe to call on every way out."""
+        if self.stopped:
+            logger.info(f"No FAILED report: the build was stopped ({self.stopped})")
+            return
+        if self.final_sent:
+            return
+        self.final_sent = True
+        reason = (reason or "The build failed").strip() or "The build failed"
+        if len(reason) > FAILED_REASON_MAX:
+            reason = reason[:FAILED_REASON_MAX - 3] + "..."
+        sent, stop = self._send(self._body({"status": "FAILED", "errorMessage": reason}), "FAILED", STATUS_TRIES)
+        if stop:
+            with self._lock:
+                self.stopped = self.stopped or stop
+            logger.warning(f"The FAILED report was answered with {stop}")
+        elif sent:
+            logger.info("Updated the status to FAILED")
+
+
+def run_command(reporter, cmd, label, cwd=None, env=None, shell=False, on_line=None, timeout=None):
+    """Runs one long external command (flutter, dart, pod, xcodebuild) and answers its return code.
+    It runs in its own process group with a time limit (COMMAND_TIMEOUT_SECONDS); past the limit the
+    whole group is killed and CommandTimeout is raised. A heartbeat goes before it starts and every
+    HEARTBEAT_SECONDS while it runs; when a reply says "cancelled" or "stale" the group is killed and
+    BuildStopped is raised. With on_line the output is read line by line, else it goes straight to
+    the console as os.system did."""
+    timeout = COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
+    if reporter is not None:
+        reporter.heartbeat()
+    logger.info(f"Running: {label}")
+    kwargs = {"cwd": cwd, "env": env, "shell": shell, "start_new_session": True}
+    if on_line is not None:
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    proc = subprocess.Popen(cmd, **kwargs)
+    if reporter is not None:
+        reporter.attach(proc)
+    done = threading.Event()
+    timed_out = []
+
+    def watch():
+        started = time.monotonic()
+        deadline = started + timeout
+        next_beat = started + HEARTBEAT_SECONDS
+        while not done.wait(max(min(deadline, next_beat) - time.monotonic(), 0)):
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out.append(True)
+                logger.error(f"{label} ran past {timeout:g} seconds: killing it")
+                kill_process_group(proc)
+                return
+            if now >= next_beat:
+                next_beat = now + HEARTBEAT_SECONDS
+                if reporter is not None and reporter.heartbeat_in_background():
+                    return
+
+    watcher = threading.Thread(target=watch, name=f"watch {label}", daemon=True)
+    watcher.start()
+    try:
+        if on_line is not None:
+            for line in proc.stdout:
+                on_line(line)
+        proc.wait()
+    finally:
+        done.set()
+        if proc.poll() is None:
+            # Left early (an interrupt, an error while reading): do not leave the command running.
+            kill_process_group(proc)
+        watcher.join(timeout=STATUS_TIMEOUT_SECONDS + 5)
+        if reporter is not None:
+            reporter.detach(proc)
+    if reporter is not None and reporter.stopped:
+        logger.warning(f"{label} was stopped: the build is {reporter.stopped}")
+        raise BuildStopped(reporter.stopped)
+    if timed_out:
+        minutes = timeout / 60
+        limit = f"{minutes:.0f} minutes" if minutes >= 1 else f"{timeout:g} seconds"
+        raise CommandTimeout(f"{label} did not finish within {limit} and was stopped")
+    return proc.returncode
+
+
+def _raise_system_exit(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def run_guarded(reporter, build):
+    """Runs build(reporter) and answers the exit code. Every way out (an error, a timeout, an
+    interrupt, SIGTERM, an exit) reports FAILED with a short reason exactly once, unless the final
+    report went already or the server stopped the build (cancelled or stale)."""
+    reason = "The build ended without reporting a result"
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, _raise_system_exit)
+    try:
+        build(reporter)
+        return 0
+    except BuildStopped as stop:
+        logger.warning(f"Build stopped because the server answered {stop}: no further reports")
+        return 0
+    except Exception as e:
+        logger.error(f"Error: {e}")
+        logger.error(f"Stack trace: {traceback.format_exc()}")
+        reason = str(e) or type(e).__name__
+        return 1
+    except BaseException as e:
+        reason = f"The builder was stopped ({type(e).__name__})"
+        logger.error(reason)
+        raise
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+        reporter.fail_once(reason)
 
 
 def build_status_payload(build_android, android_url, android_error, build_ios, ios_url, ios_error):
@@ -990,15 +1306,22 @@ logger.info(f"details.iosPublishMode: {mobileApp.get('details', {}).get('iosPubl
 logger.info(f"details.ios: {mobileApp.get('details', {}).get('ios')}")
 logger.info("================================")
 
-if 'exceptionId' in mobileApp or not 'details' in mobileApp:
+if 'exceptionId' in mobileApp or 'id' not in mobileApp:
     logger.error(f"Error: {mobileApp}")
     exit(1)
 
-try :
+# LZT-3043: next has moved the record to IN_PROGRESS already, so from here every way out reports.
+reporter = BuildReporter(url_prefix, headers, mobileApp['id'], mobileApp.get('buildId'))
 
-    requests.post(f"{url_prefix}/api/ui/applications/mobileApps/status/{mobileApp['id']}", headers=headers, json={"status": "IN_PROGRESS"})
+if not 'details' in mobileApp:
+    logger.error(f"Error: {mobileApp}")
+    reporter.fail_once("The build record has no app details")
+    exit(1)
 
-    logger.info(f"Updated the status to IN_PROGRESS")
+
+def build_mobile_app(reporter):
+
+    reporter.report({"status": "IN_PROGRESS"})
     
     details = mobileApp['details']
 
@@ -1229,18 +1552,18 @@ try :
             f.write(f"storePassword={mobileApp['androidStorePass']}\n")
 
     logger.info("Running flutter pub get...")
-    os.system(f"cd {uuid} && flutter pub get")
+    run_command(reporter, "flutter pub get", "flutter pub get", cwd=uuid, shell=True)
     
     if details.get('icon'):
         logger.info("Generating app icons...")
-        result = os.system(f"cd {uuid} && dart run flutter_launcher_icons --file pubspec.yaml")
+        result = run_command(reporter, "dart run flutter_launcher_icons --file pubspec.yaml", "flutter_launcher_icons", cwd=uuid, shell=True)
         if result != 0:
             logger.error("Failed to generate app icons")
         else:
             logger.info("App icons generated successfully")
     
     logger.info("Adding rename package and setting app name...")
-    os.system(f"cd {uuid} && dart run flutter_native_splash:create && dart pub add rename --dev && dart run rename setAppName --value \"{details['name']}\"")
+    run_command(reporter, f"dart run flutter_native_splash:create && dart pub add rename --dev && dart run rename setAppName --value \"{details['name']}\"", "splash and app name", cwd=uuid, shell=True)
 
     android_app_url = None
     ios_app_url = None
@@ -1256,12 +1579,17 @@ try :
     # ===================== Android Build =====================
     if build_android:
         logger.info("Starting Android build...")
-        os.system(f"cd {uuid} && flutter build appbundle --release")
+        try:
+            run_command(reporter, "flutter build appbundle --release", "flutter build appbundle", cwd=uuid, shell=True)
+        except CommandTimeout as timeout_error:
+            # A timeout fails Android only; iOS still builds (as any Android failure, LZT-3038)
+            android_error_message = str(timeout_error)
+            logger.error(f"Android build failed: {android_error_message}")
 
         # Check if the file is built in the output directory {uuid}/build/app/outputs/bundle/release/app-release.aab
         filePath = f"./{uuid}/build/app/outputs/bundle/release/app-release.aab"
 
-        if not os.path.exists(filePath):
+        if not android_error_message and not os.path.exists(filePath):
             # Reported with the iOS result below: an Android failure no longer stops the iOS build (LZT-3038)
             android_error_message = "the app bundle was not produced. Please, check with Engineering team"
             logger.error(f"Android build failed: {android_error_message}")
@@ -1273,6 +1601,7 @@ try :
         os.rename(filePath, newFilePath)
 
         # Upload the file to the server, using Multipart/form-data
+        reporter.heartbeat()
         fileUploadURL = f"api/files/secured/_withInClient/"
 
         with open(newFilePath, 'rb') as f:
@@ -1287,6 +1616,7 @@ try :
     # ===================== iOS Build =====================
     if build_ios:
         logger.info("Starting iOS build...")
+        reporter.heartbeat()
         keychain_path = None
         keychain_name = f"build_{uuid}.keychain-db"
         keychain_password = str(uuid_module.uuid4())
@@ -1536,14 +1866,14 @@ try :
             
             # Run pod install
             logger.info("Running pod install...")
-            os.system(f"cd {uuid}/ios && pod install")
+            run_command(reporter, "pod install", "pod install", cwd=f"{uuid}/ios", shell=True)
             
             # Build iOS IPA using xcodebuild directly for more control
             logger.info("Building iOS IPA...")
             
             # First, build the app using Flutter to prepare dependencies
             logger.info("Step 1: Running flutter build ios --release --no-codesign")
-            prep_result = os.system(f"cd {uuid} && flutter build ios --release --no-codesign")
+            prep_result = run_command(reporter, "flutter build ios --release --no-codesign", "flutter build ios", cwd=uuid, shell=True)
             if prep_result != 0:
                 raise Exception("Flutter iOS build preparation failed")
             
@@ -1951,7 +2281,8 @@ exec xcodebuild "$@"
                 
                 logger.info("Running xcodebuild with keychain unlock wrapper...")
                 # Output still streams to the console; the failing lines are kept for the status.
-                archive_code, archive_reason = run_xcodebuild(archive_cmd_wrapped, cwd=f"{uuid}/ios", env=env)
+                archive_code, archive_reason = run_xcodebuild(archive_cmd_wrapped, cwd=f"{uuid}/ios", env=env,
+                                                              reporter=reporter, label="xcodebuild archive")
                 
                 # Clean up wrapper script
                 try:
@@ -2009,7 +2340,7 @@ exec xcodebuild "$@"
                     '-exportOptionsPlist', os.path.abspath(export_options_path)
                 ]
                 logger.info(f"Export command: {' '.join(export_cmd)}")
-                build_result, export_reason = run_xcodebuild(export_cmd)
+                build_result, export_reason = run_xcodebuild(export_cmd, reporter=reporter, label="xcodebuild export")
                 
                 if build_result != 0:
                     raise Exception("iOS export failed" + (f" ({export_reason})" if export_reason else ""))
@@ -2051,6 +2382,7 @@ exec xcodebuild "$@"
             os.rename(ipa_path, new_ipa_path)
             
             # Upload the IPA file
+            reporter.heartbeat()
             fileUploadURL = f"api/files/secured/_withInClient/"
             
             with open(new_ipa_path, 'rb') as f:
@@ -2110,8 +2442,7 @@ exec xcodebuild "$@"
         raise Exception("No platform was asked for in this build")
     status_payload = build_status_payload(build_android, android_app_url, android_error_message,
                                           build_ios, ios_app_url, ios_error_message)
-    requests.post(f"{url_prefix}/api/ui/applications/mobileApps/status/{mobileApp['id']}", headers=headers, json=status_payload)
-    logger.info(f"Updated the status to {status_payload['status']}")
+    reporter.report(status_payload, final=True)
 
     # Delete the folder (unless --keep-build is specified)
     if args.keep_build:
@@ -2120,9 +2451,5 @@ exec xcodebuild "$@"
         shutil.rmtree(uuid)
         logger.info(f"Deleted the folder: {uuid}")
 
-except Exception as e:    
-    stack_trace = traceback.format_exc()
-    logger.error(f"Error: {e}")
-    logger.error(f"Stack trace: {stack_trace}")
-    requests.post(f"{url_prefix}/api/ui/applications/mobileApps/status/{mobileApp['id']}", headers=headers, json={"status": "FAILED", "errorMessage": str(e)})
-    exit(1)
+
+sys.exit(run_guarded(reporter, build_mobile_app))
