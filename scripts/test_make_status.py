@@ -12,7 +12,9 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -308,6 +310,65 @@ class StatusTest(unittest.TestCase):
             reporter.heartbeat()
             reporter.report({"status": "IN_PROGRESS"})
         self.assertEqual(server.posts, [{"status": "IN_PROGRESS"}])
+
+
+class ArchiveWrapperTest(unittest.TestCase):
+    """Runs the real wrapper script with stand-ins for security and xcodebuild (nothing is built)."""
+
+    def setUp(self):
+        self.saved = {k: M[k] for k in ("COMMAND_TIMEOUT_SECONDS", "LEFTOVER_SECONDS", "KILL_GRACE_SECONDS")}
+        M["COMMAND_TIMEOUT_SECONDS"] = 20
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = folder.name
+        self.script("security", '[ "$1" = find-identity ] && echo "  1 valid identities found"; exit 0')
+
+    def tearDown(self):
+        M.update(self.saved)
+
+    def script(self, name, body):
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/bash\n" + body + "\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def archive(self):
+        wrapper = os.path.join(self.dir, "wrapper.sh")
+        with open(wrapper, "w") as f:
+            f.write(M["xcodebuild_wrapper_script"](os.path.join(self.dir, "k.keychain-db"), "pw"))
+        os.chmod(wrapper, 0o755)
+        env = dict(os.environ, PATH=self.dir + os.pathsep + os.environ["PATH"])
+        started = time.monotonic()
+        result = M["run_xcodebuild"]([wrapper, "archive", "-scheme", "Runner"], env=env, label="xcodebuild archive")
+        return result, time.monotonic() - started
+
+    def test_finished_archive_ends_at_once(self):
+        self.script("xcodebuild", 'echo "$@" > "$(dirname "$0")/args"; echo "** ARCHIVE SUCCEEDED **"')
+        result, took = self.archive()
+        self.assertEqual(result, (0, ""))
+        self.assertLess(took, 8)     # under LEFTOVER_SECONDS: the wrapper itself lets the output go
+        with open(os.path.join(self.dir, "args")) as f:
+            self.assertEqual(f.read().strip(), "archive -scheme Runner")
+
+    def test_failed_archive_gives_its_code_and_reason(self):
+        self.script("xcodebuild", 'echo "error: No profiles for ai.modlix.x"; echo "** ARCHIVE FAILED **"; exit 65')
+        result, took = self.archive()
+        self.assertEqual(result, (65, "error: No profiles for ai.modlix.x"))
+        self.assertLess(took, 8)
+
+    def test_leftover_process_does_not_hold_a_finished_command(self):
+        M["LEFTOVER_SECONDS"] = 0.3
+        started = time.monotonic()
+        result = M["run_xcodebuild"](["bash", "-c", "sleep 60 & echo done"], label="xcodebuild export")
+        self.assertEqual(result, (0, ""))
+        self.assertLess(time.monotonic() - started, 8)
+
+    def test_hung_archive_still_times_out(self):
+        M["COMMAND_TIMEOUT_SECONDS"] = 2
+        self.script("xcodebuild", "sleep 60")
+        with self.assertRaises(M["CommandTimeout"]):
+            self.archive()
 
 
 if __name__ == "__main__":

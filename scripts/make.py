@@ -54,6 +54,75 @@ def run_xcodebuild(cmd, cwd=None, env=None, reporter=None, label="xcodebuild"):
     return returncode, "; ".join(picked)
 
 
+def xcodebuild_wrapper_script(keychain_path, keychain_password):
+    """The bash script that runs xcodebuild with the build keychain unlocked; its exit code is
+    xcodebuild's."""
+    return f"""#!/bin/bash
+set -e
+export KEYCHAIN_PATH='{keychain_path}'
+export KEYCHAIN_PASSWORD='{keychain_password}'
+
+# Function to unlock keychain
+unlock_keychain() {{
+    security unlock-keychain -u -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" 2>/dev/null || true
+    # Also try without -u flag
+    security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" 2>/dev/null || true
+}}
+
+# Unlock the keychain multiple times to ensure it stays unlocked
+unlock_keychain
+
+# Set keychain as default
+security default-keychain -d user -s "$KEYCHAIN_PATH" 2>/dev/null || true
+
+# Ensure keychain is first in search list
+CURRENT_LIST=$(security list-keychains -d user | tr -d '"' | tr '\\n' ' ')
+NEW_LIST="$KEYCHAIN_PATH $CURRENT_LIST"
+security list-keychains -d user -s $NEW_LIST 2>/dev/null || true
+
+# Set keychain settings to prevent auto-lock (no timeout, no lock when sleeping)
+security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH" 2>/dev/null || true
+
+# Unlock again
+unlock_keychain
+
+# Verify certificate is accessible
+CERT_CHECK=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" 2>/dev/null | grep -c "valid identities" || echo "0")
+if [ "$CERT_CHECK" = "0" ]; then
+    echo "Error: Certificate not found in keychain before xcodebuild" >&2
+    security find-identity -v -p codesigning "$KEYCHAIN_PATH" >&2
+    exit 1
+fi
+
+# List all identities to verify access
+echo "Available signing identities in keychain:" >&2
+security find-identity -v -p codesigning "$KEYCHAIN_PATH" >&2
+
+# Also check default search
+echo "Identities in default search:" >&2
+security find-identity -v -p codesigning 2>&1 | head -5 >&2
+
+# Keep the keychain unlocked while xcodebuild runs. The loop must not hold this script's output:
+# make.py reads that output until every process that holds it is gone, so a loop that kept it open
+# made each finished archive wait for the 45 minute limit and fail (LZT-3043).
+(
+    while kill -0 $$ 2>/dev/null; do
+        unlock_keychain
+        sleep 30
+    done
+) </dev/null >/dev/null 2>&1 &
+UNLOCK_PID=$!
+
+# Stop the loop when this script ends. No "exec" below: it would replace the shell, and the trap
+# would never run.
+trap 'kill "$UNLOCK_PID" 2>/dev/null || true' EXIT
+
+BUILD_CODE=0
+xcodebuild "$@" || BUILD_CODE=$?
+exit "$BUILD_CODE"
+"""
+
+
 # ===================== Build status, heartbeats and commands (LZT-3043) =====================
 # A build used to run flutter and xcodebuild with no time limit and to post its status without
 # reading the reply, so a build that hung or died left the record IN_PROGRESS for ever. Now:
@@ -78,6 +147,7 @@ STATUS_TRIES = 4                 # tries for a status report (heartbeats are tri
 STATUS_BACKOFF_SECONDS = 2       # 2, 4, 8 seconds between tries
 STATUS_TIMEOUT_SECONDS = 30      # one status POST
 KILL_GRACE_SECONDS = 10          # SIGTERM to the process group, then SIGKILL after this
+LEFTOVER_SECONDS = 10            # a finished command's own leftover processes may hold its output this long
 FAILED_REASON_MAX = 1000         # the FAILED reason is cut to this many characters
 
 
@@ -276,14 +346,15 @@ def run_command(reporter, cmd, label, cwd=None, env=None, shell=False, on_line=N
     whole group is killed and CommandTimeout is raised. A heartbeat goes before it starts and every
     HEARTBEAT_SECONDS while it runs; when a reply says "cancelled" or "stale" the group is killed and
     BuildStopped is raised. With on_line the output is read line by line, else it goes straight to
-    the console as os.system did."""
+    the console as os.system did. When the command has ended but a process it left behind still holds
+    its output, that process is killed after LEFTOVER_SECONDS and the command's own code counts."""
     timeout = COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
     if reporter is not None:
         reporter.heartbeat()
     logger.info(f"Running: {label}")
     kwargs = {"cwd": cwd, "env": env, "shell": shell, "start_new_session": True}
     if on_line is not None:
-        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
     proc = subprocess.Popen(cmd, **kwargs)
     if reporter is not None:
         reporter.attach(proc)
@@ -306,13 +377,37 @@ def run_command(reporter, cmd, label, cwd=None, env=None, shell=False, on_line=N
                 if reporter is not None and reporter.heartbeat_in_background():
                     return
 
-    watcher = threading.Thread(target=watch, name=f"watch {label}", daemon=True)
-    watcher.start()
-    try:
-        if on_line is not None:
+    read_error = []
+
+    def read_output():
+        try:
             for line in proc.stdout:
                 on_line(line)
+        except Exception as e:
+            read_error.append(e)
+            kill_process_group(proc)     # nobody reads its output any more: it would block
+
+    watcher = threading.Thread(target=watch, name=f"watch {label}", daemon=True)
+    watcher.start()
+    reader = None
+    if on_line is not None:
+        reader = threading.Thread(target=read_output, name=f"output {label}", daemon=True)
+        reader.start()
+    try:
         proc.wait()
+        done.set()
+        if reader is not None:
+            reader.join(LEFTOVER_SECONDS)
+            if reader.is_alive():
+                logger.warning(f"{label} ended but a process it started still holds its output: stopping that process")
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except (ProcessLookupError, PermissionError):
+                        break
+                    reader.join(KILL_GRACE_SECONDS)
+                    if not reader.is_alive():
+                        break
     finally:
         done.set()
         if proc.poll() is None:
@@ -328,6 +423,8 @@ def run_command(reporter, cmd, label, cwd=None, env=None, shell=False, on_line=N
         minutes = timeout / 60
         limit = f"{minutes:.0f} minutes" if minutes >= 1 else f"{timeout:g} seconds"
         raise CommandTimeout(f"{label} did not finish within {limit} and was stopped")
+    if read_error:
+        raise read_error[0]
     return proc.returncode
 
 
@@ -2195,68 +2292,7 @@ def build_mobile_app(reporter):
                 
                 # Create a wrapper script that ensures keychain is unlocked before xcodebuild
                 # This is necessary because xcodebuild spawns processes that need keychain access
-                wrapper_script = f"""#!/bin/bash
-set -e
-export KEYCHAIN_PATH='{keychain_path}'
-export KEYCHAIN_PASSWORD='{keychain_password}'
-
-# Function to unlock keychain
-unlock_keychain() {{
-    security unlock-keychain -u -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" 2>/dev/null || true
-    # Also try without -u flag
-    security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" 2>/dev/null || true
-}}
-
-# Unlock the keychain multiple times to ensure it stays unlocked
-unlock_keychain
-
-# Set keychain as default
-security default-keychain -d user -s "$KEYCHAIN_PATH" 2>/dev/null || true
-
-# Ensure keychain is first in search list
-CURRENT_LIST=$(security list-keychains -d user | tr -d '"' | tr '\\n' ' ')
-NEW_LIST="$KEYCHAIN_PATH $CURRENT_LIST"
-security list-keychains -d user -s $NEW_LIST 2>/dev/null || true
-
-# Set keychain settings to prevent auto-lock (no timeout, no lock when sleeping)
-security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH" 2>/dev/null || true
-
-# Unlock again
-unlock_keychain
-
-# Verify certificate is accessible
-CERT_CHECK=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" 2>/dev/null | grep -c "valid identities" || echo "0")
-if [ "$CERT_CHECK" = "0" ]; then
-    echo "Error: Certificate not found in keychain before xcodebuild" >&2
-    security find-identity -v -p codesigning "$KEYCHAIN_PATH" >&2
-    exit 1
-fi
-
-# List all identities to verify access
-echo "Available signing identities in keychain:" >&2
-security find-identity -v -p codesigning "$KEYCHAIN_PATH" >&2
-
-# Also check default search
-echo "Identities in default search:" >&2
-security find-identity -v -p codesigning 2>&1 | head -5 >&2
-
-# Run xcodebuild with keychain unlocked
-# Use a background process to keep keychain unlocked during build
-(
-    while true; do
-        unlock_keychain
-        sleep 30
-    done
-) &
-UNLOCK_PID=$!
-
-# Trap to kill the unlock process when xcodebuild exits
-trap "kill $UNLOCK_PID 2>/dev/null || true" EXIT
-
-# Run xcodebuild - it will inherit the keychain environment
-# Use exec to ensure xcodebuild runs in the same process
-exec xcodebuild "$@"
-"""
+                wrapper_script = xcodebuild_wrapper_script(keychain_path, keychain_password)
                 # Use absolute path for wrapper script
                 wrapper_path = os.path.abspath(f"./{uuid}/ios/xcodebuild_wrapper.sh")
                 wrapper_dir = os.path.dirname(wrapper_path)
