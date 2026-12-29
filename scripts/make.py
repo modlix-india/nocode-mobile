@@ -658,7 +658,12 @@ def create_temporary_keychain(keychain_name, keychain_password):
 
 
 def import_certificate_to_keychain(keychain_path, cert_path, cert_password, keychain_password):
-    """Import a .p12 certificate into the keychain."""
+    """Import a .p12 certificate into the keychain.
+
+    Returns None, or macOS's reason when the import failed but the persistent keychain still holds
+    identities from earlier builds: usually the same certificate, so the build goes on, and the
+    reason is told if the certificate then turns out to be missing (LZT-3043)."""
+    import_problem = None
     logger.info(f"=== Importing certificate to keychain ===")
     logger.info(f"Certificate path: {cert_path}")
     logger.info(f"Keychain path: {keychain_path}")
@@ -759,6 +764,8 @@ def import_certificate_to_keychain(keychain_path, cert_path, cert_password, keyc
                 # Don't fail if we can verify the keychain has certificates
                 if "valid identities" in verify_result.stdout:
                     logger.info("✓ Certificate appears to already be in keychain, continuing...")
+                    if "already exists" not in result.stderr:
+                        import_problem = result.stderr.strip() or f"security import ended with code {result.returncode}"
                 else:
                     logger.error(f"Certificate import failed and no certificates found. stdout: {result.stdout}, stderr: {result.stderr}")
                     raise Exception(f"Failed to import certificate: {result.stderr}")
@@ -841,6 +848,7 @@ def import_certificate_to_keychain(keychain_path, cert_path, cert_password, keyc
         logger.warning("This may cause signing issues if the certificate type is incorrect")
     
     logger.info("=== Certificate imported and verified successfully ===")
+    return import_problem
 
 
 def verify_signing_certificate(keychain_path, team_id, expected_cert_type="iOS Distribution"):
@@ -1034,6 +1042,47 @@ def verify_certificate_in_profile(profile_path, keychain_path, team_id):
     logger.info(f"Signing certificate fingerprint (will use for CODE_SIGN_IDENTITY): {signing_cert_fp}")
     logger.info("✓ Signing certificate IS included in provisioning profile")
     return True, None, signing_cert_fp
+
+
+def describe_profile(profile_path):
+    """(profile name, its certificate's name, that certificate's end date) for a message; each may be None."""
+    name = subject = until = None
+    try:
+        with open(profile_path, 'rb') as f:
+            content = f.read()
+        info = plistlib.loads(content[content.find(b'<?xml'):content.find(b'</plist>') + len(b'</plist>')])
+        name = info.get('Name')
+        shown = subprocess.run(['openssl', 'x509', '-inform', 'DER', '-noout', '-subject', '-enddate', '-nameopt', 'multiline,utf8'],
+                               input=info['DeveloperCertificates'][0], capture_output=True, timeout=10).stdout.decode('utf-8', 'replace')
+        found = re.search(r'commonName\s*=\s*(.+)', shown)
+        subject = found.group(1).strip() if found else None
+        found = re.search(r'notAfter=(\w+)\s+(\d+)\s+\S+\s+(\d{4})', shown)
+        until = f"{found.group(2)} {found.group(1)} {found.group(3)}" if found else None
+    except Exception as e:
+        logger.warning(f"Could not read the provisioning profile's certificate: {e}")
+    return name, subject, until
+
+
+def tenant_signing_problem(profile_path, keychain_path, import_problem):
+    """Why an app on the client's own Apple account cannot be signed, in words its owner can act on
+    (LZT-3043). The page shows this text; the fingerprints stay in the log."""
+    if import_problem:
+        if re.search(r'password|MAC verification|passphrase', import_problem, re.I):
+            return ("The iOS certificate could not be opened with the saved password. "
+                    "Enter the certificate password again, or upload the certificate (.p12) with its own password, then save.")
+        return (f"The iOS certificate could not be read ({import_problem[:200]}). "
+                "Export it again as a .p12 file, upload it with its password, then save.")
+    name, subject, until = describe_profile(profile_path)
+    profile = f'The provisioning profile "{name}"' if name else "The provisioning profile"
+    cert = (f'the certificate "{subject}"' if subject else "another certificate") + (f" (valid until {until})" if until else "")
+    # Without -v the list also has the identities macOS does not accept.
+    listed = subprocess.run(['security', 'find-identity', '-p', 'codesigning', keychain_path], capture_output=True, text=True).stdout
+    if any(fp in listed for fp in extract_profile_certificates(profile_path)):
+        return (f"{profile} was made with {cert}. That certificate is no longer valid: it has expired or was revoked. "
+                "Create a new certificate and a new profile in your Apple Developer account, upload both with the certificate password, then save.")
+    return (f"The iOS certificate and the provisioning profile do not match. {profile} was made with {cert}, "
+            "which is not the certificate uploaded here. Upload the .p12 file of that certificate with its password, "
+            "or make the profile again in your Apple Developer account with the certificate you uploaded, and upload the new profile. Then save.")
 
 
 def install_provisioning_profile(profile_path):
@@ -1852,7 +1901,7 @@ def build_mobile_app(reporter):
                     logger.info(f"Using provisioning profile from file: {profile_path}")
             
             # Import certificate to temporary keychain
-            import_certificate_to_keychain(keychain_path, cert_path, ios_creds['cert_password'], keychain_password)
+            import_problem = import_certificate_to_keychain(keychain_path, cert_path, ios_creds['cert_password'], keychain_password)
             
             # Optionally import to login keychain if LOGIN_KEYCHAIN_PASSWORD is set
             # This can help xcodebuild find the certificate, but is not required
@@ -1907,7 +1956,12 @@ def build_mobile_app(reporter):
             
             # Verify certificate matches team ID
             logger.info("Verifying certificate matches team ID...")
-            verify_signing_certificate(keychain_path, ios_creds['team_id'], "iOS Distribution")
+            try:
+                verify_signing_certificate(keychain_path, ios_creds['team_id'], "iOS Distribution")
+            except Exception:
+                if ios_creds['mode'] == 'TENANT_ACCOUNT' and import_problem:
+                    raise Exception(tenant_signing_problem(profile_path, keychain_path, import_problem))
+                raise
             
             # Install provisioning profile
             logger.info(f"Installing provisioning profile from: {profile_path}")
@@ -1929,6 +1983,8 @@ def build_mobile_app(reporter):
             # include signing certificate" errors.
             is_cert_valid, cert_error, cert_hash = verify_certificate_in_profile(profile_path, keychain_path, ios_creds['team_id'])
             if not is_cert_valid:
+                if ios_creds['mode'] == 'TENANT_ACCOUNT':
+                    raise Exception(tenant_signing_problem(profile_path, keychain_path, import_problem))
                 raise Exception(cert_error)
             if cert_hash:
                 logger.info(f"Using certificate fingerprint for CODE_SIGN_IDENTITY: {cert_hash[:20]}...")

@@ -7,8 +7,10 @@ are loaded here.
 Run: python3 scripts/test_make_status.py
 """
 import ast
+import hashlib
 import json
 import os
+import plistlib
 import signal
 import subprocess
 import sys
@@ -369,6 +371,94 @@ class ArchiveWrapperTest(unittest.TestCase):
         self.script("xcodebuild", "sleep 60")
         with self.assertRaises(M["CommandTimeout"]):
             self.archive()
+
+
+class TenantSigningTest(unittest.TestCase):
+    """The reason an app on the client's own Apple account gets when it cannot be signed. Real
+    certificates and p12 files from openssl; `security` is a stand-in."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = folder.name
+        self.profile_cert, self.other_cert = self.cert("one"), self.cert("two")
+        self.profile = os.path.join(self.dir, "p.mobileprovision")
+        with open(self.profile, "wb") as f:
+            f.write(b"signed" + plistlib.dumps({"Name": "CP Profile", "DeveloperCertificates": [self.profile_cert]}) + b"tail")
+        self.p12 = os.path.join(self.dir, "c.p12")
+        with open(self.p12, "wb") as f:
+            f.write(b"x")
+
+    def cert(self, name):
+        path = os.path.join(self.dir, name)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-keyout", path + ".key",
+                        "-outform", "DER", "-out", path, "-subj", f"/CN=Apple Distribution: {name} (TEAM123456)/O=Shop"],
+                       check=True, capture_output=True)
+        with open(path, "rb") as f:
+            return f.read()
+
+    def security(self, valid=(), invalid=(), import_error=None):
+        """Puts a `security` on PATH whose keychain holds these certificates."""
+        line = lambda c: f'  1) {hashlib.sha1(c).hexdigest().upper()} "Apple Distribution: X (TEAM123456)"'
+        good = "\n".join(map(line, valid)) + f"\n  {len(valid)} valid identities found"
+        every = "\n".join(map(line, [*valid, *invalid])) + "\n" + good
+        for name, text in (("good", good), ("every", every), ("err", import_error or "")):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write(text)
+        path = os.path.join(self.dir, "security")
+        with open(path, "w") as f:
+            f.write(f"""#!/bin/bash
+case "$1" in
+  find-identity) [ "$2" = -v ] && cat {self.dir}/good || cat {self.dir}/every ;;
+  import) if [ -s {self.dir}/err ]; then cat {self.dir}/err >&2; exit 1; fi ;;
+esac
+""")
+        os.chmod(path, 0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": self.dir + os.pathsep + os.environ["PATH"]})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_import(self):
+        return M["import_certificate_to_keychain"](self.dir, self.p12, "pw", "kpw")
+
+    def problem(self, import_problem=None):
+        return M["tenant_signing_problem"](self.profile, self.dir, import_problem)
+
+    def test_matching_certificate_is_used_even_after_a_failed_import(self):
+        self.security(valid=[self.other_cert, self.profile_cert], import_error="some failure")
+        self.assertEqual(self.run_import(), "some failure")
+        ok, error, used = M["verify_certificate_in_profile"](self.profile, self.dir, "TEAM123456")
+        self.assertEqual((ok, error, used), (True, None, hashlib.sha1(self.profile_cert).hexdigest().upper()))
+
+    def test_good_and_repeated_imports_report_no_problem(self):
+        self.security(valid=[self.profile_cert])
+        self.assertIsNone(self.run_import())
+        self.security(valid=[self.profile_cert], import_error="security: SecKeychainItemImport: The specified item already exists in the keychain.")
+        self.assertIsNone(self.run_import())
+
+    def test_mismatch_names_the_profile_and_its_certificate(self):
+        self.security(valid=[self.other_cert])
+        self.assertFalse(M["verify_certificate_in_profile"](self.profile, self.dir, "TEAM123456")[0])
+        text = self.problem(self.run_import())
+        self.assertIn("do not match", text)
+        self.assertIn('"CP Profile" was made with the certificate "Apple Distribution: one (TEAM123456)" (valid until ', text)
+        self.assertNotIn("this machine", text)
+
+    def test_wrong_password_is_not_called_a_mismatch(self):
+        self.security(valid=[self.other_cert], import_error="security: SecKeychainItemImport: MAC verification failed during PKCS12 import (wrong password?)")
+        text = self.problem(self.run_import())
+        self.assertIn("could not be opened with the saved password", text)
+        self.assertNotIn("do not match", text)
+
+    def test_expired_certificate_is_named_as_such(self):
+        self.security(valid=[self.other_cert], invalid=[self.profile_cert])
+        self.assertIn("no longer valid", self.problem(self.run_import()))
+
+    def test_unreadable_profile_still_gives_a_reason(self):
+        with open(self.profile, "wb") as f:
+            f.write(b"junk")
+        self.security(valid=[self.other_cert])
+        self.assertIn("do not match. The provisioning profile was made with another certificate", self.problem())
 
 
 if __name__ == "__main__":
